@@ -2125,32 +2125,38 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 		log.Warningf("could not find a suitable gofer FD to monitor")
 		return
 	}
-	go func() {
-		log.Debugf("Monitoring gofer health for container %q", info.cid)
-		events := []unix.PollFd{
-			{
-				Fd:     int32(goferFD),
-				Events: unix.POLLHUP | unix.POLLRDHUP,
-			},
-		}
-		_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
-			// Use ppoll instead of poll because it's already allowed in seccomp.
-			n, err := unix.Ppoll(events, nil, nil)
-			return uintptr(n), 0, err
-		})
-		if err != nil {
-			panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
-		}
+	go l.monitorGofer(info.cid, goferFD)
+}
 
-		tg, _ := l.threadGroupFromID(execID{cid: info.cid})
-		if tg == nil {
-			return
-		}
-		log.Infof("Gofer socket disconnected, killing container %q", info.cid)
-		if err := l.signalAllProcesses(info.cid, int32(linux.SIGKILL)); err != nil {
-			log.Warningf("Error killing container %q after gofer stopped: %s", info.cid, err)
-		}
-	}()
+// monitorGofer waits for goferFD to disconnect and kills cid's processes if
+// any task in cid has not yet begun exiting. It returns true if SIGKILL was
+// sent.
+func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+	log.Debugf("Monitoring gofer health for container %q", cid)
+	events := []unix.PollFd{
+		{
+			Fd:     int32(goferFD),
+			Events: unix.POLLHUP | unix.POLLRDHUP,
+		},
+	}
+	_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
+		// Use ppoll instead of poll because it's already allowed in seccomp.
+		n, err := unix.Ppoll(events, nil, nil)
+		return uintptr(n), 0, err
+	})
+	if err != nil {
+		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
+	}
+
+	tg, _ := l.threadGroupFromID(execID{cid: cid})
+	if tg == nil || !l.k.HasNonExitingContainerTasks(cid) {
+		return false
+	}
+	log.Infof("Gofer socket disconnected, killing container %q", cid)
+	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
+	}
+	return true
 }
 
 // destroySubcontainer stops a container if it is still running and cleans up

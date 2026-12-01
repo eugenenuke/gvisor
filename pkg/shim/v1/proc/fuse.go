@@ -22,15 +22,42 @@ import (
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 )
 
+var (
+	abortContainerFuse   = utils.AbortContainerFuse
+	fuseAbortWaitTimeout = 1 * time.Second
+)
+
 func (p *Init) abortFuse() error {
 	if !p.FuseAbort {
 		return nil
 	}
-	if err := utils.AbortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
+	if err := abortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
 		log.L.Warningf("Failed to abort FUSE connections for container %q: %v", p.id, err)
 		return err
 	}
 	return nil
+}
+
+// abortFuseIfWaitWedged waits briefly for p.waitBlock to close when runsc
+// already reports the container as stopped during a forced kill. If wait still
+// has not completed, teardown is stuck (for example, closing a FUSE FD during
+// mount namespace destruction) and FUSE connections are aborted.
+//
+// +checklocksexclude:p.mu
+func (p *Init) abortFuseIfWaitWedged(ctx context.Context) {
+	timer := time.NewTimer(fuseAbortWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-p.waitBlock:
+		return
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+		if !p.isExited() {
+			log.L.Warningf("Container %q reports stopped during SIGKILL but wait has not completed; aborting FUSE connections", p.id)
+			p.abortFuse()
+		}
+	}
 }
 
 func (p *Init) isExited() bool {
