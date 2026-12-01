@@ -544,20 +544,7 @@ func (p *Init) delete(ctx context.Context) error {
 		}
 		return cause
 	}
-	if p.FuseAbort {
-		ioWatchdogCtx, ioCancel := context.WithTimeout(ctx, fuseAbortWaitTimeout)
-		ioErr := p.waitForIO(ioWatchdogCtx)
-		ioCancel()
-		if ioErr != nil && errors.Is(ioWatchdogCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			log.L.Warningf("Container %q delete I/O drain wedged; aborting FUSE connections", p.id)
-			p.abortFuse()
-			ioErr = p.waitForIO(ctx)
-		}
-		if ioErr != nil {
-			p.closeIO()
-			return ioErr
-		}
-	} else if err := p.waitForIO(ctx); err != nil {
+	if err := p.waitForIO(ctx); err != nil {
 		p.closeIO()
 		return err
 	}
@@ -701,22 +688,15 @@ func (p *Init) resize(ws console.WinSize) error {
 
 // Kill kills the init process.
 func (p *Init) Kill(ctx context.Context, signal uint32, all bool) error {
-	runtimeCtx, unlock, err := p.lockRuntime(ctx)
+	ctx, unlock, err := p.lockRuntime(ctx)
 	if err != nil {
 		return err
 	}
-	err = p.initState.Kill(runtimeCtx, signal, all)
-	if err != nil {
-		p.killSandboxAfterExplicitKillTimeout(context.Cause(runtimeCtx), signal, all)
-	}
-	needFuseCheck := p.FuseAbort &&
-		unix.Signal(signal) == unix.SIGKILL &&
-		errors.Is(err, errdefs.ErrNotFound) &&
-		!p.isExited()
-	unlock()
+	defer unlock()
 
-	if needFuseCheck {
-		p.abortFuseIfWaitWedged(ctx)
+	err = p.initState.Kill(ctx, signal, all)
+	if err != nil {
+		p.killSandboxAfterExplicitKillTimeout(context.Cause(ctx), signal, all)
 	}
 	return err
 }
