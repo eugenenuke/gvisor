@@ -2148,8 +2148,13 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
+	tg, err := l.threadGroupFromID(execID{cid: cid})
+	if tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+		return false
+	}
 	if !l.k.HasNonExitingContainerTasks(cid) {
-		log.Debugf("Gofer socket disconnected for container %q, but no non-exiting tasks remain; skipping SIGKILL", cid)
+		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", cid)
 		return false
 	}
 	log.Infof("Gofer socket disconnected, killing container %q", cid)
