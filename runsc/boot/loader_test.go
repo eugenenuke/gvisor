@@ -3315,7 +3315,10 @@ func TestRestoreHostFSAccess(t *testing.T) {
 	}
 }
 
-func TestGoferMonitorSkipsExitingContainer(t *testing.T) {
+// TestGoferMonitorSkipsExitedContainer verifies monitorGofer's skip path after
+// the container has exited (WaitExit has already reaped the task; the mid-exit
+// TaskExitInitiated state is covered directly in kernel.TestHasNonExitingContainerTasks).
+func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	l, cleanup, err := createLoader(testConfig(), testSpec())
 	if err != nil {
 		t.Fatalf("createLoader: %v", err)
@@ -3358,7 +3361,7 @@ func TestGoferMonitorSkipsExitingContainer(t *testing.T) {
 	select {
 	case got := <-killed:
 		if got {
-			t.Fatal("monitorGofer sent SIGKILL for an already-exiting container")
+			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("monitorGofer did not return after peer close")
