@@ -396,6 +396,15 @@ type Task struct {
 	// exited.
 	goroutineStopped sync.WaitGroup `state:"nosave"`
 
+	// liveGoroutineAccounted is true if TaskSet.newTask pre-incremented
+	// tg.liveGoroutines for this task before releasing TaskSet.mu, so
+	// Task.Start must not increment it again. This prevents
+	// ThreadGroup.WaitExited from observing liveGoroutines == 0 for a cloned
+	// task before the parent invokes Task.Start.
+	//
+	// Only accessed by the creating goroutine before Task.run begins.
+	liveGoroutineAccounted bool `state:"nosave"`
+
 	// ptraceTracer is the task that is ptrace-attached to this one. If
 	// ptraceTracer is nil, this task is not being traced.
 	//

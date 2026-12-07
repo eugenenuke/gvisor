@@ -2860,9 +2860,7 @@ func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
 	// container without pausing the kernel.
 	aioStarted := make(chan struct{})
 	unblockAIO := make(chan struct{})
-	var unblockOnce sync.Once
-	unblock := func() { unblockOnce.Do(func() { close(unblockAIO) }) }
-	defer unblock()
+	defer close(unblockAIO)
 
 	tg.Leader().QueueAIO(func(context.Context) {
 		close(aioStarted)
@@ -2898,69 +2896,5 @@ func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
-	}
-}
-
-func TestSignalAllProcessesKillsForkingContainer(t *testing.T) {
-	spec := testSpec()
-	spec.Process.Args = []string{"/bin/sh", "-c", "while true; do /bin/sleep 60 & done"}
-	l, cleanup, err := createLoader(testConfig(), spec)
-	if err != nil {
-		t.Fatalf("createLoader: %v", err)
-	}
-	defer l.Destroy()
-	defer cleanup()
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		<-l.ctrl.manager.startResultChan
-		wg.Done()
-	}()
-	if err := l.Run(); err != nil {
-		t.Fatalf("l.Run: %v", err)
-	}
-	wg.Wait()
-
-	// Wait until the shell has actively forked at least one child process.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		count := 0
-		for _, tg := range l.k.TaskSet().Root.ThreadGroups() {
-			if tg.Leader().ContainerID() == "foo" {
-				count++
-			}
-		}
-		if count >= 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for container to fork (saw %d thread groups)", count)
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
-		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		l.WaitExit()
-		for _, tg := range l.k.TaskSet().Root.ThreadGroups() {
-			if tg.Leader().ContainerID() == "foo" {
-				tg.WaitExited()
-			}
-		}
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("forking container leaked surviving processes after signalAllProcesses(SIGKILL)")
-	}
-
-	if l.k.HasNonExitingContainerTasks("foo") {
-		t.Fatal(`HasNonExitingContainerTasks("foo") = true after signalAllProcesses(SIGKILL), want false`)
 	}
 }

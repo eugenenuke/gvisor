@@ -463,6 +463,14 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	tg.tasksCount++
 	tg.liveTasks++
 	tg.activeTasks++
+	if srcT != nil {
+		// Cloned tasks always invoke Task.Start before clone returns. Account
+		// the goroutine before releasing ts.mu so a concurrent
+		// ThreadGroup.WaitExited caller cannot observe liveGoroutines == 0
+		// and return prematurely (or race with Add).
+		tg.liveGoroutines.Add(1)
+		t.liveGoroutineAccounted = true
+	}
 
 	// Propagate external TaskSet stops to the new task.
 	t.stopCount = atomicbitops.FromInt32(ts.stopCount)
@@ -585,10 +593,18 @@ func (ns *PIDNamespace) allocateTID() (ThreadID, error) {
 func (t *Task) Start(tid ThreadID) {
 	// If the task was restored, it may be "starting" after having already exited.
 	if t.runState == nil {
+		if t.liveGoroutineAccounted {
+			t.liveGoroutineAccounted = false
+			t.tg.liveGoroutines.Done()
+		}
 		return
 	}
 	t.goroutineStopped.Add(1)
-	t.tg.liveGoroutines.Add(1)
+	if t.liveGoroutineAccounted {
+		t.liveGoroutineAccounted = false
+	} else {
+		t.tg.liveGoroutines.Add(1)
+	}
 	t.tg.pidns.owner.runningGoroutines.Add(1)
 
 	// Task is now running in system mode.
