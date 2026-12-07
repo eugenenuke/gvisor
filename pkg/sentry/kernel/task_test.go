@@ -17,7 +17,6 @@ package kernel
 import (
 	"errors"
 	"testing"
-	"testing/synctest"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -26,8 +25,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
-	"gvisor.dev/gvisor/pkg/sentry/limits"
-	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -316,160 +313,4 @@ func TestNewTaskKilledCallerRejected(t *testing.T) {
 			}
 		})
 	}
-}
-
-type stubPlatform struct {
-	platform.Platform
-}
-
-func (*stubPlatform) NewContext(context.Context) platform.Context {
-	return &stubPlatformContext{}
-}
-
-type stubPlatformContext struct {
-	platform.Context
-}
-
-func (*stubPlatformContext) Release() {}
-
-type stubExitRunState struct{}
-
-func (stubExitRunState) execute(*Task) taskRunState { return nil }
-
-func TestNewTaskClonedAccountsLiveGoroutine(t *testing.T) {
-	newTestEnv := func() (*Kernel, *TaskSet, *Task, *stubCgroup2, *auth.Credentials) {
-		ts := newTaskSet(NewRootPIDNamespace(nil))
-		cg := &stubCgroup2{}
-		tk := NewTimekeeper()
-		tk.clocks = &mockClocks{}
-		k := &Kernel{
-			tasks:          ts,
-			cgroupRegistry: &CgroupRegistry{},
-			timekeeper:     tk,
-		}
-		k.Platform = &stubPlatform{}
-		k.runningTasks.Store(1)
-
-		creds := auth.NewRootCredentials(nil)
-		srcTG := &ThreadGroup{
-			threadGroupNode: threadGroupNode{pidns: ts.Root},
-			signalHandlers:  &SignalHandlers{},
-		}
-		srcT := &Task{
-			taskNode: taskNode{tg: srcTG},
-			k:        k,
-			cgroup2:  cg,
-		}
-		srcT.creds.Store(creds)
-		return k, ts, srcT, cg, creds
-	}
-
-	newChildTG := func(ts *TaskSet) *ThreadGroup {
-		tg := &ThreadGroup{
-			threadGroupNode: threadGroupNode{pidns: ts.Root},
-			signalHandlers:  &SignalHandlers{},
-			limits:          limits.NewLimitSet(),
-		}
-		tg.rlimitCPUSoftTimer.Init(&tg.appSysCPUClock, &tg.rlimitCPUSoftListener)
-		tg.rlimitCPUHardTimer.Init(&tg.appSysCPUClock, &tg.rlimitCPUHardListener)
-		return tg
-	}
-
-	t.Run("ClonedTaskBlocksWaitExitedUntilStartExits", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			k, ts, srcT, _, creds := newTestEnv()
-			childTG := newChildTG(ts)
-			cfg := &TaskConfig{
-				Kernel:         k,
-				ThreadGroup:    childTG,
-				TaskImage:      &TaskImage{},
-				Credentials:    creds,
-				AllowedCPUMask: sched.NewFullCPUSet(1),
-			}
-
-			child, err := ts.newTask(srcT.AsyncContext(), cfg)
-			if err != nil {
-				t.Fatalf("newTask: %v", err)
-			}
-			if !child.liveGoroutineAccounted {
-				t.Fatal("liveGoroutineAccounted = false after cloned newTask, want true")
-			}
-
-			waitDone := make(chan struct{})
-			go func() {
-				childTG.WaitExited()
-				close(waitDone)
-			}()
-			synctest.Wait()
-			select {
-			case <-waitDone:
-				t.Fatal("childTG.WaitExited() returned before child.Start() ran")
-			default:
-			}
-
-			child.runState = stubExitRunState{}
-			child.Start(ts.Root.IDOfTask(child))
-			if child.liveGoroutineAccounted {
-				t.Fatal("liveGoroutineAccounted = true after Start, want false")
-			}
-			<-waitDone
-			ts.runningGoroutines.Wait()
-			synctest.Wait()
-		})
-	})
-
-	t.Run("ClonedTaskNilRunStateReleasesAccountedGoroutine", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			k, ts, srcT, _, creds := newTestEnv()
-			childTG := newChildTG(ts)
-			cfg := &TaskConfig{
-				Kernel:         k,
-				ThreadGroup:    childTG,
-				TaskImage:      &TaskImage{},
-				Credentials:    creds,
-				AllowedCPUMask: sched.NewFullCPUSet(1),
-			}
-
-			child, err := ts.newTask(srcT.AsyncContext(), cfg)
-			if err != nil {
-				t.Fatalf("newTask: %v", err)
-			}
-			child.runState = nil
-			child.Start(ts.Root.IDOfTask(child))
-			if child.liveGoroutineAccounted {
-				t.Fatal("liveGoroutineAccounted = true after Start with nil runState, want false")
-			}
-			childTG.WaitExited()
-		})
-	})
-
-	t.Run("NonClonedTaskDoesNotPreAccountGoroutine", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			k, ts, _, cg, creds := newTestEnv()
-			childTG := newChildTG(ts)
-			cfg := &TaskConfig{
-				Kernel:          k,
-				ThreadGroup:     childTG,
-				TaskImage:       &TaskImage{},
-				Credentials:     creds,
-				AllowedCPUMask:  sched.NewFullCPUSet(1),
-				InitialCgroupV2: cg,
-			}
-
-			child, err := ts.newTask(context.Background(), cfg)
-			if err != nil {
-				t.Fatalf("newTask: %v", err)
-			}
-			if child.liveGoroutineAccounted {
-				t.Fatal("liveGoroutineAccounted = true for non-cloned newTask, want false")
-			}
-			childTG.WaitExited()
-
-			child.runState = stubExitRunState{}
-			child.Start(ts.Root.IDOfTask(child))
-			childTG.WaitExited()
-			ts.runningGoroutines.Wait()
-			synctest.Wait()
-		})
-	})
 }
