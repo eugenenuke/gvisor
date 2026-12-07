@@ -191,6 +191,7 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/cleanup",
+        "//pkg/context",
         "//pkg/control/server",
         "//pkg/cpuid",
         "//pkg/fd",

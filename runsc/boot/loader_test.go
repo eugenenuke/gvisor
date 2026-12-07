@@ -30,6 +30,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -2825,5 +2826,141 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("running container did not exit after gofer disconnect")
+	}
+}
+
+func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	tg, err := l.threadGroupFromID(execID{cid: "foo"})
+	if err != nil {
+		t.Fatalf("threadGroupFromID: %v", err)
+	}
+
+	// Queue an AIO goroutine that stays blocked so Kernel.Pause() would hang on
+	// aioGoroutines.Wait(). signalAllProcesses must still succeed and kill the
+	// container without pausing the kernel.
+	aioStarted := make(chan struct{})
+	unblockAIO := make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(unblockAIO) }) }
+	defer unblock()
+
+	tg.Leader().QueueAIO(func(context.Context) {
+		close(aioStarted)
+		<-unblockAIO
+	})
+	<-aioStarted
+
+	sigErr := make(chan error, 1)
+	go func() {
+		sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
+	}()
+	select {
+	case err := <-sigErr:
+		if err != nil {
+			t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("signalAllProcesses blocked while an AIO goroutine prevented Kernel.Pause")
+	}
+
+	if l.k.IsPaused() {
+		t.Fatal("kernel is paused after signalAllProcesses")
+	}
+
+	done := make(chan linux.WaitStatus, 1)
+	go func() {
+		done <- l.WaitExit()
+	}()
+	select {
+	case status := <-done:
+		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+	}
+}
+
+func TestSignalAllProcessesKillsForkingContainer(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sh", "-c", "while true; do /bin/sleep 60 & done"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	// Wait until the shell has actively forked at least one child process.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		count := 0
+		for _, tg := range l.k.TaskSet().Root.ThreadGroups() {
+			if tg.Leader().ContainerID() == "foo" {
+				count++
+			}
+		}
+		if count >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for container to fork (saw %d thread groups)", count)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.WaitExit()
+		for _, tg := range l.k.TaskSet().Root.ThreadGroups() {
+			if tg.Leader().ContainerID() == "foo" {
+				tg.WaitExited()
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("forking container leaked surviving processes after signalAllProcesses(SIGKILL)")
+	}
+
+	if l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal(`HasNonExitingContainerTasks("foo") = true after signalAllProcesses(SIGKILL), want false`)
 	}
 }
