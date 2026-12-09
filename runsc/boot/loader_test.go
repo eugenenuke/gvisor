@@ -2949,8 +2949,6 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	}
 	defer l.Destroy()
 	defer cleanup()
-	// Unblock sink.Clone before l.Destroy() runs on early failure.
-	defer sink.unblock()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -2959,8 +2957,16 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 		wg.Done()
 	}()
 	if err := l.Run(); err != nil {
+		sink.unblock()
 		t.Fatalf("l.Run: %v", err)
 	}
+	// Ensure all guest tasks exit before cleanup() closes the gofer and
+	// l.Destroy() tears down kernel state, including on early t.Fatal.
+	defer func() {
+		sink.unblock()
+		_ = l.signalAllProcesses("foo", int32(linux.SIGKILL))
+		l.k.WaitExited()
+	}()
 	wg.Wait()
 
 	var childTGID kernel.ThreadID
@@ -3020,17 +3026,5 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	case <-waitDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("childTG.WaitExited() did not return after SIGKILL")
-	}
-
-	// Wait for the root process to exit too before defer l.Destroy() releases
-	// kernel resources.
-	exitDone := make(chan linux.WaitStatus, 1)
-	go func() {
-		exitDone <- l.WaitExit()
-	}()
-	select {
-	case <-exitDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
 	}
 }
