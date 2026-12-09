@@ -2718,7 +2718,9 @@ func (l *Loader) signalAllProcesses(cid string, signo int32) error {
 	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
 	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
 	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
-	// Kernel.extMu.
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks, matching Linux/runc semantics
+	// (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 

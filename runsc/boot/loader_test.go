@@ -41,6 +41,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
@@ -2894,6 +2896,140 @@ func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
 		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
 			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+	}
+}
+
+type cloneBlockingSink struct {
+	seccheck.SinkDefaults
+	once        sync.Once
+	cloned      chan kernel.ThreadID
+	release     chan struct{}
+	releaseOnce sync.Once
+}
+
+func (*cloneBlockingSink) Name() string { return "clone-blocking-test-sink" }
+
+func (s *cloneBlockingSink) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *cloneBlockingSink) Clone(_ context.Context, _ seccheck.FieldSet, info *pb.CloneInfo) error {
+	if info.Flags&linux.CLONE_THREAD != 0 {
+		return nil
+	}
+	s.once.Do(func() {
+		s.cloned <- kernel.ThreadID(info.CreatedThreadGroupId)
+		<-s.release
+	})
+	return nil
+}
+
+func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
+	if err := seccheck.Create(&seccheck.SessionConfig{Name: seccheck.DefaultSessionName}, true); err != nil {
+		t.Fatalf("seccheck.Create: %v", err)
+	}
+	defer func() {
+		_ = seccheck.Delete(seccheck.DefaultSessionName)
+	}()
+
+	sink := &cloneBlockingSink{
+		cloned:  make(chan kernel.ThreadID, 1),
+		release: make(chan struct{}),
+	}
+	seccheck.Global.AppendSink(sink, []seccheck.PointReq{{Pt: seccheck.PointClone}})
+
+	spec := testSpec()
+	// Use a compound command so /bin/sh forks /bin/sleep instead of exec'ing it.
+	spec.Process.Args = []string{"/bin/sh", "-c", "/bin/sleep 60; :"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	// Unblock sink.Clone before l.Destroy() runs on early failure.
+	defer sink.unblock()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	var childTGID kernel.ThreadID
+	select {
+	case childTGID = <-sink.cloned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for PointClone")
+	}
+
+	childTG := l.k.TaskSet().Root.ThreadGroupWithID(childTGID)
+	if childTG == nil {
+		t.Fatalf("ThreadGroupWithID(%d) = nil", childTGID)
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		childTG.WaitExited()
+		close(waitDone)
+	}()
+
+	// While Task.Clone is paused in PointClone (after NewTask publication,
+	// before deferred nt.Start), WaitExited must stay blocked.
+	select {
+	case <-waitDone:
+		t.Fatal("childTG.WaitExited() returned before cloned child started")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Release Task.Clone. Deferred nt.Start must acquire the child's own
+	// liveGoroutines count before Clone's deferred Done() runs, so WaitExited
+	// stays blocked while /bin/sleep 60 is running.
+	sink.unblock()
+	deadline := time.Now().Add(5 * time.Second)
+	for childTG.Leader().GoroutineID() == 0 {
+		select {
+		case <-waitDone:
+			t.Fatal("childTG.WaitExited() returned while cloned child was starting")
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for cloned child goroutine to start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-waitDone:
+		t.Fatal("childTG.WaitExited() returned while cloned child was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Killing the container must allow WaitExited to complete (verifying the
+	// temporary liveGoroutines count was released).
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+	}
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("childTG.WaitExited() did not return after SIGKILL")
+	}
+
+	// Wait for the root process to exit too before defer l.Destroy() releases
+	// kernel resources.
+	exitDone := make(chan linux.WaitStatus, 1)
+	go func() {
+		exitDone <- l.WaitExit()
+	}()
+	select {
+	case <-exitDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
 	}
